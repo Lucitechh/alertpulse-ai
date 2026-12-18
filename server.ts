@@ -13,6 +13,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
 const MAX_LOG_CHARS = 250_000;
 
+const REQUEST_TIMEOUT_MS = 90_000;
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
+
 interface IncidentItem {
   title: string;
   severity: "Critical" | "High" | "Medium" | "Low";
@@ -31,52 +34,26 @@ interface GeminiTriagePayload {
 const TRIAGE_SCHEMA = {
   type: "object",
   properties: {
-    summary: {
-      type: "string",
-      description:
-        "A concise 2-3 sentence executive summary in plain English describing what is failing, the primary blast radius, and immediate priority.",
-    },
+    summary: { type: "string" },
     incidents: {
       type: "array",
-      description:
-        "Distinct incidents grouped by shared root cause from the raw logs, payloads, or tickets, ordered from highest severity to lowest.",
+      maxItems: 3,
       items: {
         type: "object",
         properties: {
-          title: {
-            type: "string",
-            description: "Clear, specific incident headline.",
-          },
+          title: { type: "string" },
           severity: {
             type: "string",
             enum: ["Critical", "High", "Medium", "Low"],
-            description: "Operational severity rating.",
           },
-          count: {
-            type: "integer",
-            description:
-              "Count of log lines, failed events, or tickets grouped into this incident (minimum 1).",
-          },
-          first_seen: {
-            type: "string",
-            description:
-              "Earliest timestamp observed for this incident in the logs, or 'Not specified' if absent.",
-          },
-          root_cause: {
-            type: "string",
-            description:
-              "Plain-English explanation of why this failure is occurring, referencing concrete signals from the input.",
-          },
-          impact: {
-            type: "string",
-            description:
-              "Clear description of user, service, or downstream operational impact.",
-          },
+          count: { type: "integer" },
+          first_seen: { type: "string" },
+          root_cause: { type: "string" },
+          impact: { type: "string" },
           runbook_steps: {
             type: "array",
+            maxItems: 4,
             items: { type: "string" },
-            description:
-              "Ordered, practical remediation and verification steps an IT support or on-call engineer can execute immediately.",
           },
         },
         required: [
@@ -94,17 +71,15 @@ const TRIAGE_SCHEMA = {
   required: ["summary", "incidents"],
 };
 
-const SYSTEM_INSTRUCTION = `You are AlertPulse AI, a senior incident triage copilot for IT support and site reliability teams.
-Your job is to inspect raw system logs, webhook failure payloads, stack traces, or support tickets and turn noisy operational data into clear, deduplicated incidents.
-
-Rules:
-1. Group duplicate, retrying, or closely cascading errors that share the same underlying cause into a single incident instead of repeating identical entries.
-2. Count or accurately estimate the number of occurrences/events represented in the input for each grouped incident.
-3. Extract the earliest timestamp ("first_seen") for each incident from the log text; if no timestamp exists, return "Not specified".
-4. Write "root_cause" and "impact" in clear, jargon-accessible plain English while still citing concrete hostnames, status codes, queue names, or error identifiers found in the input.
-5. Provide 3 to 6 concrete, ordered "runbook_steps" per incident covering immediate containment/mitigation, verification, and follow-up prevention.
-6. Order incidents by severity (Critical -> High -> Medium -> Low) and then by event count descending.
-7. Never invent unrelated infrastructure details not grounded in the pasted logs.`;
+const SYSTEM_INSTRUCTION = `You are AlertPulse AI, an IT incident triage copilot. Group duplicate or cascading errors into at most 3 concise incidents.
+Keep text very short:
+- summary: 1 short sentence in plain English.
+- count: grouped event count (>=1).
+- first_seen: earliest timestamp or "Not specified".
+- root_cause: 1 short plain-English sentence citing key codes/hosts.
+- impact: 1 short sentence describing operational impact.
+- runbook_steps: up to 4 brief actionable steps per incident.
+Order by severity (Critical > High > Medium > Low).`;
 
 function getErrorStatus(err: unknown): number | undefined {
   if (typeof err === "object" && err !== null) {
@@ -123,22 +98,45 @@ function getErrorMessage(err: unknown): string {
   return "Unknown upstream error";
 }
 
+function isTimeoutError(err: unknown): boolean {
+  if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
+    return true;
+  }
+  const msg = getErrorMessage(err).toLowerCase();
+  return msg.includes("timed out") || msg.includes("timeout") || msg.includes("aborted");
+}
+
 function isTransientError(err: unknown): boolean {
   const status = getErrorStatus(err);
   if (status === 429 || status === 502 || status === 503 || status === 504) {
     return true;
   }
   const msg = getErrorMessage(err).toLowerCase();
-  return (
-    msg.includes("timeout") ||
-    msg.includes("econnreset") ||
-    msg.includes("unavailable") ||
-    msg.includes("temporarily")
-  );
+  return msg.includes("econnreset") || msg.includes("unavailable");
 }
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(`Analysis timed out after ${Math.round(ms / 1000)} seconds.`);
+      err.name = "TimeoutError";
+      reject(err);
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
 }
 
 function normalizePayload(raw: unknown): GeminiTriagePayload {
@@ -157,6 +155,7 @@ function normalizePayload(raw: unknown): GeminiTriagePayload {
 
   const incidents: IncidentItem[] = rawIncidents
     .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+    .slice(0, 3)
     .map((item) => {
       const severityRaw = typeof item.severity === "string" ? item.severity.trim() : "Medium";
       const severity = (validSeverities.has(severityRaw) ? severityRaw : "Medium") as
@@ -173,7 +172,9 @@ function normalizePayload(raw: unknown): GeminiTriagePayload {
       const steps = Array.isArray(item.runbook_steps)
         ? item.runbook_steps
             .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-            .map((s) => s.trim())
+            .map((s) => s.trim().replace(/^\d+[.)]\s+/, ""))
+            .filter((s) => s.length > 0)
+            .slice(0, 4)
         : [];
 
       return {
@@ -249,31 +250,49 @@ async function createServer() {
 
     const ai = new GoogleGenAI({
       apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      httpOptions: {
+        timeout: REQUEST_TIMEOUT_MS,
+        headers: { "User-Agent": "aistudio-build" },
+      },
     });
 
-    const prompt = `Analyse the following raw operational logs, webhook payloads, or support tickets. Group duplicate and related errors into distinct incidents, and return the structured JSON response.\n\n--- RAW LOGS START ---\n${rawLogs}\n--- RAW LOGS END ---`;
+    const prompt = `Group these logs/tickets into at most 3 incidents:\n\n${rawLogs}`;
+    const startedAt = Date.now();
+    const deadline = startedAt + REQUEST_TIMEOUT_MS;
 
     let lastError: unknown;
-    const maxAttempts = 3;
+    const maxAttempts = 2;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const interaction = await ai.interactions.create({
-          model: "gemini-4-hydrogen",
-          input: prompt,
-          system_instruction: SYSTEM_INSTRUCTION,
-          generation_config: {
-            thinking_level: "low",
-          },
-          store: false,
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: TRIAGE_SCHEMA,
-          },
-        });
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 1000) {
+        const timeoutErr = new Error("Analysis timed out after 90 seconds.");
+        timeoutErr.name = "TimeoutError";
+        lastError = timeoutErr;
+        break;
+      }
 
+      const attemptStart = Date.now();
+      try {
+        const interaction = await withTimeout(
+          ai.interactions.create({
+            model: GEMINI_MODEL,
+            input: prompt,
+            system_instruction: SYSTEM_INSTRUCTION,
+            generation_config: {
+              thinking_level: "minimal",
+            },
+            store: false,
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: TRIAGE_SCHEMA,
+            },
+          }),
+          remainingMs
+        );
+
+        const durationMs = Date.now() - attemptStart;
         const outputText = interaction.output_text?.trim();
         if (!outputText) {
           throw new Error("Gemini returned an empty response.");
@@ -281,6 +300,14 @@ async function createServer() {
 
         const parsed = JSON.parse(outputText);
         const normalized = normalizePayload(parsed);
+
+        console.log("[AlertPulse Gemini OK]", {
+          model: GEMINI_MODEL,
+          attempt,
+          inputChars: rawLogs.length,
+          durationMs,
+          incidents: normalized.incidents.length,
+        });
 
         res.json({
           summary: normalized.summary,
@@ -290,17 +317,42 @@ async function createServer() {
         return;
       } catch (err) {
         lastError = err;
-        if (attempt < maxAttempts && isTransientError(err)) {
-          await sleep(450 * attempt);
+        const attemptMs = Date.now() - attemptStart;
+        console.warn("[AlertPulse Gemini Attempt Failed]", {
+          model: GEMINI_MODEL,
+          attempt,
+          durationMs: attemptMs,
+          status: getErrorStatus(err),
+          error: getErrorMessage(err),
+        });
+        if (isTimeoutError(err)) {
+          break;
+        }
+        if (attempt < maxAttempts && isTransientError(err) && deadline - Date.now() > 5000) {
+          await sleep(400);
           continue;
         }
         break;
       }
     }
 
+    const totalMs = Date.now() - startedAt;
     const status = getErrorStatus(lastError);
     const rawMsg = getErrorMessage(lastError);
-    console.error("[AlertPulse API Error]", { status, message: rawMsg });
+    console.error("[AlertPulse API Error]", {
+      model: GEMINI_MODEL,
+      totalMs,
+      status,
+      message: rawMsg,
+    });
+
+    if (isTimeoutError(lastError)) {
+      res.status(504).json({
+        error:
+          "Analysis timed out after 90 seconds. Please click Retry Analysis or trim very large log batches.",
+      });
+      return;
+    }
 
     if (status === 400 || status === 401 || status === 403) {
       res.status(status === 400 ? 400 : 403).json({

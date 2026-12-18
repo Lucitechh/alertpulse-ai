@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -20,6 +20,8 @@ import type {
 } from "./types/incident";
 
 type SeverityFilter = "All" | IncidentSeverity;
+
+const ANALYSE_TIMEOUT_MS = 90_000;
 
 const SEVERITY_ORDER: Record<IncidentSeverity, number> = {
   Critical: 0,
@@ -80,6 +82,7 @@ export default function App() {
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<TriageAnalysisResponse | null>(null);
   const [isAnalysing, setIsAnalysing] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("All");
   const [searchQuery, setSearchQuery] = useState("");
@@ -88,6 +91,15 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const inputSectionRef = useRef<HTMLElement | null>(null);
   const resultsSectionRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!isAnalysing) return;
+    setElapsedSeconds(0);
+    const intervalId = window.setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [isAnalysing]);
 
   const lineCount = useMemo(() => {
     if (!logsText) return 0;
@@ -174,15 +186,22 @@ export default function App() {
     }
 
     setIsAnalysing(true);
+    setElapsedSeconds(0);
     setErrorMessage(null);
     setSeverityFilter("All");
     setSearchQuery("");
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => {
+      controller.abort();
+    }, ANALYSE_TIMEOUT_MS);
 
     try {
       const response = await fetch("/api/analyse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ logs: trimmed }),
+        signal: controller.signal,
       });
 
       let payload: unknown;
@@ -211,12 +230,19 @@ export default function App() {
 
       setAnalysis(data);
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Network error while contacting the triage server. Check your connection and try again.";
-      setErrorMessage(message);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setErrorMessage(
+          "Analysis timed out after 90 seconds. Please click Retry Analysis or trim very large log batches."
+        );
+      } else {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Network error while contacting the triage server. Check your connection and try again.";
+        setErrorMessage(message);
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setIsAnalysing(false);
     }
   }
@@ -436,7 +462,7 @@ export default function App() {
                 {isAnalysing ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                    <span>Analysing Logs...</span>
+                    <span className="tabular-nums">Analysing... {elapsedSeconds}s</span>
                   </>
                 ) : (
                   <>
@@ -503,6 +529,15 @@ export default function App() {
             {/* Loading State */}
             {isAnalysing && (
               <div className="space-y-4" aria-busy="true" aria-label="Analysing logs">
+                <div className="bg-[#111827] border border-slate-800/90 rounded-lg px-5 py-3.5 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2.5 text-sm text-slate-200">
+                    <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0" aria-hidden="true" />
+                    <span>Analysing logs with Gemini</span>
+                  </div>
+                  <div className="text-xs font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                    {elapsedSeconds}s elapsed · 90s timeout
+                  </div>
+                </div>
                 <div className="bg-[#111827] border border-slate-800/90 rounded-lg p-5 animate-pulse">
                   <div className="h-4 w-44 bg-slate-800 rounded mb-3" />
                   <div className="h-3.5 w-full bg-slate-800/80 rounded mb-2" />
