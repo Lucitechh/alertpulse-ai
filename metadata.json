@@ -1,0 +1,6 @@
+{
+  "name": "AlertPulse AI",
+  "description": "Incident triage copilot for IT support teams that groups noisy logs, webhook failures, and support tickets into structured incidents with root cause and runbooks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
